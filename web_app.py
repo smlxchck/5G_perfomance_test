@@ -4,6 +4,8 @@ import pandas as pd
 from calculator import (
     CellConfig, run_simulation, format_console_report,
     NR_BANDS, band_bw_options, get_n_size_grid,   # справочник диапазонов NR (TS 38.101-1)
+    SCENARIOS,                                    # пресеты сценариев (город, мероприятие, село итд)
+    TRAFFIC_SERVICES, service_payload_pools,      # сервисы и их пакеты DL/UL
     plot_resource_grid_heatmap, plot_users_dynamics, plot_mcs_histogram,
     plot_re_level_grid,      # RE-level визуализация одного TTI
     plot_soc_load_diagram,   # SoC-схема: нагрузка блоков через Shared RAM / AXI4
@@ -63,30 +65,95 @@ def _style_block_table(df):
 with st.sidebar:
     st.header("Параметры конфигурации")
 
+    # пресеты сценариев: выставляют сразу всю конфигурацию (RF + абоненты + трафик).
+    # "Свой (вручную)" - всё настраивается вручную
+    scenario_names = ["Свой (вручную)"] + list(SCENARIOS)
+    scenario = st.selectbox("Сценарий", scenario_names, index=0)
+    preset = SCENARIOS[scenario] if scenario in SCENARIOS else None
+    if preset:
+        st.caption(preset["desc"])
+
     # каскад: band -> дуплекс (определяется диапазоном) -> SCS -> BW.
-    # Невозможные комбинации теперь не попадают в списки (TS 38.101-1)
+    # Невозможные комбинации просто не попадают в списки (TS 38.101-1).
+    # На пресете конфигурация ниже блокируется (disabled), значения берутся из SCENARIOS.
+    # Ключи виджетов привязаны к сценарию, чтобы при его смене значения гарантированно
+    # выставлялись заново (иначе Streamlit помнит старое состояние по ключу)
+    locked = preset is not None
+
     band = st.selectbox("Диапазон (band)", list(NR_BANDS),
-                        index=list(NR_BANDS).index("n78"),
+                        index=list(NR_BANDS).index(preset["band"] if preset else "n78"),
+                        disabled=locked, key=f"band_{scenario}",
                         help="Диапазон задаёт режим дуплекса и допустимые SCS/полосы")
     band_info = NR_BANDS[band]
     duplex = band_info["duplex"]
     st.caption(f"{band}: {duplex}, {band_info['freq']}")
 
     scs_options = [s for s in band_info["scs"] if band_bw_options(band, s)]
+    scs_default = preset["scs_khz"] if preset and preset["scs_khz"] in scs_options \
+        else (30 if 30 in scs_options else scs_options[0])
     scs_khz = st.selectbox("SCS (нумерология), кГц", scs_options,
-                           index=scs_options.index(30) if 30 in scs_options else 0)
+                           index=scs_options.index(scs_default),
+                           disabled=locked, key=f"scs_{scenario}")
 
     available_bw = band_bw_options(band, scs_khz)
+    bw_default = preset["bw_mhz"] if preset and preset["bw_mhz"] in available_bw else available_bw[-1]
     bw_mhz = st.selectbox("Полоса (BW), МГц", available_bw,
-                          index=len(available_bw) - 1)
+                          index=available_bw.index(bw_default),
+                          disabled=locked, key=f"bw_{scenario}")
 
     tdd_pattern = "DDDSU"
     if duplex == "TDD":
-        tdd_pattern = st.text_input("TDD slot-паттерн (D/U/S)", value="DDDSU",
+        tdd_pattern = st.text_input("TDD slot-паттерн (D/U/S)",
+                                    value=preset["tdd_pattern"] if preset else "DDDSU",
+                                    disabled=locked, key=f"tdd_{scenario}",
                                     help="Строка из D/U/S длиной 5-10, минимум один D и один U")
 
-    num_layers = st.selectbox("MIMO слои", [1, 2], index=0,
-                               help="1 = SISO, 2 = 2x2 MIMO")
+    num_layers = st.selectbox("MIMO слои", [1, 2],
+                              index=[1, 2].index(preset["num_layers"]) if preset else 0,
+                              disabled=locked, key=f"mimo_{scenario}",
+                              help="1 = SISO, 2 = 2x2 MIMO")
+
+    # абоненты и трафик: на пресете берутся из SCENARIOS, вручную - из ползунков ниже.
+    st.divider()
+    with st.expander("Абоненты и трафик"):
+        ue_start = st.slider("UE в начале симуляции", 1, 30,
+                             value=preset["start_users"] if preset else 6,
+                             disabled=locked, key=f"ue_start_{scenario}")
+        ue_max = st.slider("Максимум UE в соте", 1, 30,
+                           value=preset["max_users"] if preset else 15,
+                           disabled=locked, key=f"ue_max_{scenario}")
+        ue_prb_cap = st.slider("Лимит PRB на одного UE", 1, 273,
+                               value=preset["max_prb_per_ue"] if preset else 40,
+                               disabled=locked, key=f"ue_prb_{scenario}",
+                               help="Чтобы всем хватило места в сетке")
+        ue_snr = st.slider("Диапазон SNR абонентов, дБ", 0.0, 30.0,
+                           value=preset["snr_range"] if preset else (10.0, 25.0),
+                           disabled=locked, key=f"ue_snr_{scenario}")
+
+        # сервисы трафика вместо ручных размеров пакетов: каждый сервис несёт свои
+        # типовые пакеты DL/UL (модель трафика вместо случайных чисел для тестов)
+        ue_services = st.multiselect(
+            "Сервисы трафика", list(TRAFFIC_SERVICES),
+            default=list(preset["services"]) if preset else ["Веб и мессенджеры"],
+            disabled=locked, key=f"ue_srv_{scenario}",
+            help="Типовые сервисы и их характерные размеры пакетов - см. подпись под списком")
+        dl_pool, ul_pool = service_payload_pools(ue_services or ["Веб и мессенджеры"])
+        st.caption("Пул пакетов: DL " + ", ".join(f"{b} Б" for b in dl_pool)
+                   + " · UL " + ", ".join(f"{b} Б" for b in ul_pool))
+
+    # ue_cfg для CellConfig. на пресете - из SCENARIOS, вручную - из виджетов.
+    # Пулы пакетов DL/UL в обоих случаях разворачиваются из сервисов через service_payload_pools
+    # users_change_prob вручную не настраивается - дефолт CellConfig
+    if preset:
+        ue_cfg = {k: preset[k] for k in
+                  ("start_users", "min_users", "max_users", "max_prb_per_ue",
+                   "users_change_prob", "snr_range")}
+        ue_cfg["payload_dl_options"], ue_cfg["payload_ul_options"] = \
+            service_payload_pools(preset["services"])
+    else:
+        ue_cfg = dict(start_users=ue_start, max_users=ue_max, max_prb_per_ue=ue_prb_cap,
+                      snr_range=ue_snr,
+                      payload_dl_options=dl_pool, payload_ul_options=ul_pool)
 
     st.divider()
     num_sim_ttis = st.slider("Длительность симуляции, TTI", 500, 20000, 6000, step=500)
@@ -127,7 +194,7 @@ with st.sidebar:
 if run_button:
     try:
         config = CellConfig(band=band, bw_mhz=bw_mhz, scs_khz=scs_khz,
-                            tdd_pattern=tdd_pattern, num_layers=num_layers)
+                            tdd_pattern=tdd_pattern, num_layers=num_layers, **ue_cfg)
     except ValueError as e:
         st.error(str(e))
         st.stop()

@@ -159,6 +159,16 @@ class CellConfig:
     scs_khz: int = 30
     tdd_pattern: str = TDD_PATTERN_DEFAULT
     num_layers: int = 1   # 1 = SISO, 2 = 2x2 MIMO итд
+    # параметры сценария абонентов
+    start_users: int = 6        # кол-во абонентов в начале симуляции
+    min_users: int = 1          # минимум абонентов в соте
+    max_users: int = 15         # максимум абонентов в соте
+    max_prb_per_ue: int = 40    # лимит PRB на одного (чтоб всем хватило места в сетке)
+    users_change_prob: float = 0.0001  # шанс прихода/ухода группы абонентов за один TTI
+    snr_range: tuple = (10.0, 25.0)    # диапазон стартового SNR абонентов, дБ
+    # пулы пакетов DL/UL. по умолчанию - сервис "Веб и мессенджеры" (см. TRAFFIC_SERVICES)
+    payload_dl_options: tuple = (300, 600, 1000)
+    payload_ul_options: tuple = (100, 300)
     tti_duration_ms: float = field(init=False)
     n_size_grid: int = field(init=False)
     mu: int = field(init=False)
@@ -186,6 +196,69 @@ class CellConfig:
         self.tti_duration_ms = get_tti_duration_ms(self.scs_khz)
         self.n_size_grid = get_n_size_grid(self.bw_mhz, self.scs_khz)
         self.mu = get_numerology_mu(self.scs_khz)
+
+# Пресеты сценариев: типовые условия эксплуатации соты. Ключи совпадают с полями CellConfig, поэтому пресет разворачивается в конфиг как CellConfig(**{...}) без ключей "desc" и "services" (services разворачивается в payload_*_options через service_payload_pools).
+SCENARIOS = {
+    "Густонаселённый город": {
+        "desc": "Макросота в центре: много абонентов, крупные загрузки, 2x2 MIMO.",
+        "band": "n78", "bw_mhz": 100, "scs_khz": 30, "tdd_pattern": "DDDSU", "num_layers": 2,
+        "start_users": 12, "min_users": 8, "max_users": 15, "max_prb_per_ue": 20,
+        "users_change_prob": 0.0002, "snr_range": (12.0, 28.0),
+        "services": ("Веб и мессенджеры", "Видео (стриминг)"),
+    },
+    "Массовое мероприятие": {
+        "desc": "Пик нагрузки: полный сектор, короткий TTI (60 кГц), жирные пакеты.",
+        "band": "n78", "bw_mhz": 100, "scs_khz": 60, "tdd_pattern": "DDDSU", "num_layers": 2,
+        "start_users": 15, "min_users": 10, "max_users": 15, "max_prb_per_ue": 9,
+        "users_change_prob": 0.0005, "snr_range": (15.0, 30.0),
+        "services": ("Видео (стриминг)", "Файлы и обновления"),
+    },
+    "Пригород": {
+        "desc": "Спальный район на n3 (FDD): средняя нагрузка, стабильный состав.",
+        "band": "n3", "bw_mhz": 20, "scs_khz": 15, "num_layers": 1,
+        "start_users": 6, "max_users": 10, "max_prb_per_ue": 10,
+        "users_change_prob": 0.0001, "snr_range": (10.0, 25.0),
+        "services": ("Веб и мессенджеры", "VoIP (голос)"),
+    },
+    "Сельская местность": {
+        "desc": "Большая площадь покрытия на n28 (FDD): мало UE, низкий SNR на краю.",
+        "band": "n28", "bw_mhz": 10, "scs_khz": 15, "num_layers": 1,
+        "start_users": 2, "max_users": 6, "max_prb_per_ue": 25,
+        "users_change_prob": 0.00005, "snr_range": (2.0, 15.0),
+        "services": ("VoIP (голос)", "IoT / телеметрия"),
+    },
+    "Промзона / IIoT": {
+        "desc": "Управляющий трафик вверх: паттерн DSUUU, тяжёлый UL, стабильный SNR.",
+        "band": "n77", "bw_mhz": 100, "scs_khz": 30, "tdd_pattern": "DSUUU", "num_layers": 1,
+        "start_users": 8, "max_users": 12, "max_prb_per_ue": 20,
+        "users_change_prob": 0.0001, "snr_range": (15.0, 30.0),
+        "services": ("IoT / телеметрия",),
+    },
+}
+
+# типовые сервисы и характерные размеры их пакетов в байтах.
+TRAFFIC_SERVICES = {
+    "VoIP (голос)":       {"dl": (200,),           "ul": (200,),
+                           "note": "G.711: 160 Б речи за 20 мс + 40 Б RTP/UDP/IP"},
+    "Веб и мессенджеры":  {"dl": (300, 600, 1000), "ul": (100, 300),
+                           "note": "мелкие объекты страниц, сообщения"},
+    "Видео (стриминг)":   {"dl": (1400, 1500),     "ul": (40,),
+                           "note": "TCP-сегменты ~MTU 1500 Б, вверх только ACK"},
+    "IoT / телеметрия":   {"dl": (50,),            "ul": (20, 50, 100),
+                           "note": "отчёты сенсоров mMTC, тяжесть в UL"},
+    "Файлы и обновления": {"dl": (1500, 3000),     "ul": (300,),
+                           "note": "загрузки крупными чанками"},
+}
+
+def service_payload_pools(services):
+    # пулы пакетов DL/UL по выбранным сервисам. пустой выбор = веб и мессенджеры
+    dl, ul = set(), set()
+    for s in services or ["Веб и мессенджеры"]:
+        if s not in TRAFFIC_SERVICES:
+            raise ValueError(f"Неизвестный сервис '{s}'. Доступны: {', '.join(TRAFFIC_SERVICES)}")
+        dl.update(TRAFFIC_SERVICES[s]["dl"])
+        ul.update(TRAFFIC_SERVICES[s]["ul"])
+    return tuple(sorted(dl)), tuple(sorted(ul))
 
 def calculate_resources_for_packet(packet_size_bytes, mcs_index, start_prb=0, scs_khz=30, n_size_grid=273, num_layers=1, rv=0):
     # start_prb нужен для сдвига абонентов друг за другом в сетке. На расположение RE rv не влияет (только на выбор кодированных бит), поэтому сохраняем его как метаданные в PhyProcessingSizes.
@@ -389,15 +462,16 @@ def generate_simulation_scenario(num_ttis, config=None):
     array_of_ttis_dl = []
     array_of_ttis_ul = []
 
-    # сценарий
-    start_users_count = 6      # кол-во пользователей в начале
-    change_probability = 0.0001  # шанс изменения (0.01 = 1%)
-    max_cell_users = 15        # максимум пользователей в соте
-    min_cell_users = 1         # минимум пользователей
-    max_prb_per_ue = 40        # лимит ресурсов на одного (чтобы всем хватило места) так как 273 ресурсных блока
+    # параметры сценария берём из CellConfig - их выставляет UI или пресет SCENARIOS
+    start_users_count = config.start_users
+    change_probability = config.users_change_prob
+    max_cell_users = config.max_users
+    min_cell_users = config.min_users
+    max_prb_per_ue = config.max_prb_per_ue
+    snr_lo, snr_hi = config.snr_range
 
     # стартовый пул пользователей
-    active_users = {i: random.uniform(10.0, 25.0) for i in range(1, start_users_count + 1)}
+    active_users = {i: random.uniform(snr_lo, snr_hi) for i in range(1, start_users_count + 1)}
 
     # состояние HARQ: у каждого абонента свой пул процессов
     # busy_until[pid] = TTI, в который придёт ACK/NACK
@@ -469,7 +543,7 @@ def generate_simulation_scenario(num_ttis, config=None):
                 for _ in range(num_to_change):
                     if len(active_users) < max_cell_users:
                         new_id = max(active_users.keys()) + 1 if active_users else 1
-                        active_users[new_id] = random.uniform(5.0, 25.0)
+                        active_users[new_id] = random.uniform(snr_lo, snr_hi)
 
             elif change_type == 'remove':
                 for _ in range(num_to_change):
@@ -550,7 +624,7 @@ def generate_simulation_scenario(num_ttis, config=None):
                     pid = _free_pid(st)
                     # место в сетке проверяем ДО расчёта: если курсор дошёл до края (n_size_grid), свободных PRB нет - новый пакет в этом TTI не запланировать
                     if pid != -1 and current_prb_dl < config.n_size_grid:
-                        payload_dl = random.choice([50, 100, 300, 600, 1000])
+                        payload_dl = random.choice(config.payload_dl_options)
                         res_dl = calculate_resources_for_packet(payload_dl, mcs, start_prb=current_prb_dl, scs_khz=config.scs_khz, n_size_grid=config.n_size_grid, num_layers=config.num_layers)
                         alloc_prbs_dl = min(res_dl["Allocated PRBs"], max_prb_per_ue)
                         # PDCCH считается отдельно от PDSCH - свой Polar-кодер, не занимает PRB данных
@@ -622,7 +696,7 @@ def generate_simulation_scenario(num_ttis, config=None):
                 if not ul_tx_done:
                     pid = _free_pid(st)
                     if pid != -1 and current_prb_ul < config.n_size_grid:
-                        payload_ul = random.choice([10, 20, 50, 100, 300])
+                        payload_ul = random.choice(config.payload_ul_options)
                         res_ul = calculate_resources_for_packet(payload_ul, mcs, start_prb=current_prb_ul, scs_khz=config.scs_khz, n_size_grid=config.n_size_grid, num_layers=config.num_layers)
                         alloc_prbs_ul = min(res_ul["Allocated PRBs"], max_prb_per_ue)
 
@@ -982,7 +1056,7 @@ def format_console_report(df, metrics, config):
     # текстовый отчёт в исходном консольном формате
     duplex_info = f"TDD [{config.tdd_pattern}]" if config.duplex == "TDD" else "FDD"
     lines = []
-    lines.append(f"=== Конфигурация: {duplex_info} | BW: {config.bw_mhz}MHz | SCS: {config.scs_khz}kHz "
+    lines.append(f"=== Конфигурация: {config.band} {duplex_info} | BW: {config.bw_mhz}MHz | SCS: {config.scs_khz}kHz "
                   f"| μ={config.mu} | NSizeGrid: {config.n_size_grid} PRB | TTI: {config.tti_duration_ms}ms ===")
     lines.append(f"Всего записей в симуляции: {metrics['total_records']}")
     lines.append("\n--- Фрагмент базы данных (первые 10 операций) ---")
