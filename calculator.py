@@ -52,6 +52,42 @@ prb_table = {
     (80,60):107,(100,60):135,
 }
 
+# Справочник диапазонов NR FR1: дуплекс, частоты, разрешённые SCS и полосы.
+# SCS и BW - по TS 38.101-1 Табл. 5.3.5-1, частоты - по Табл. 5.2-1.
+# Пары (BW, SCS) дополнительно пересекаются с prb_table - в UI попадают только те,
+# для которых известно число PRB.
+NR_BANDS = {
+    # FR1 FDD
+    "n3":  {"duplex": "FDD", "freq": "1710-1785 / 1805-1880 МГц",
+            "scs": [15, 30, 60], "bw": [5, 10, 15, 20, 25, 30, 40]},
+    "n7":  {"duplex": "FDD", "freq": "2500-2570 / 2620-2690 МГц",
+            "scs": [15, 30, 60], "bw": [5, 10, 15, 20, 25, 30, 40, 50]},
+    "n20": {"duplex": "FDD", "freq": "832-862 / 791-821 МГц",
+            "scs": [15, 30],    "bw": [5, 10, 15, 20]},
+    "n28": {"duplex": "FDD", "freq": "703-748 / 758-803 МГц",
+            "scs": [15, 30],    "bw": [5, 10, 15, 20, 30]},
+    # FR1 TDD
+    "n41": {"duplex": "TDD", "freq": "2496-2690 МГц",
+            "scs": [15, 30, 60], "bw": [10, 15, 20, 30, 40, 50, 60, 80, 90, 100]},
+    "n77": {"duplex": "TDD", "freq": "3300-4200 МГц",
+            "scs": [15, 30, 60], "bw": [10, 15, 20, 25, 30, 40, 50, 60, 70, 80, 90, 100]},
+    "n78": {"duplex": "TDD", "freq": "3300-3800 МГц",
+            "scs": [15, 30, 60], "bw": [10, 15, 20, 25, 30, 40, 50, 60, 70, 80, 90, 100]},
+    "n79": {"duplex": "TDD", "freq": "4400-5000 МГц",
+            "scs": [15, 30, 60], "bw": [40, 50, 60, 80, 100]},
+}
+
+def get_band_params(band):
+    # параметры диапазона по имени; незнакомый band сразу отбрасываем
+    if band not in NR_BANDS:
+        raise ValueError(f"Неизвестный диапазон '{band}'. Доступны: {', '.join(NR_BANDS)}")
+    return NR_BANDS[band]
+
+def band_bw_options(band, scs_khz):
+    # полосы, разрешённые диапазоном на этой SCS и при этом присутствующие в prb_table
+    b = get_band_params(band)
+    return sorted({bw for bw in b["bw"] if (bw, scs_khz) in prb_table})
+
 def get_n_size_grid(bw_mhz, scs_khz):
     key = (bw_mhz, scs_khz)
     if key not in prb_table:
@@ -118,7 +154,7 @@ class TtiSlot:
 @dataclass
 class CellConfig:
     # конфигурация CELL базовой станции
-    duplex: str = "FDD"
+    band: str = "n78"        # диапазон NR - определяет дуплекс и допустимые SCS/BW
     bw_mhz: int = 100
     scs_khz: int = 30
     tdd_pattern: str = TDD_PATTERN_DEFAULT
@@ -126,13 +162,30 @@ class CellConfig:
     tti_duration_ms: float = field(init=False)
     n_size_grid: int = field(init=False)
     mu: int = field(init=False)
+    duplex: str = field(init=False)   # вычисляется из band: n78 -> TDD, n3 -> FDD
 
     def __post_init__(self):
+        # валидация по справочнику диапазонов: невозможные комбинации отсекаем сразу.
+        # дуплекс не выбирается - он жёстко привязан к диапазону (TS 38.101-1)
+        b = get_band_params(self.band)
+        self.duplex = b["duplex"]
+        if self.scs_khz not in b["scs"]:
+            raise ValueError(f"SCS {self.scs_khz} кГц не разрешена для {self.band} "
+                             f"(TS 38.101-1): {b['scs']}")
+        if self.bw_mhz not in b["bw"] or (self.bw_mhz, self.scs_khz) not in prb_table:
+            raise ValueError(f"Полоса {self.bw_mhz} МГц не поддерживается для {self.band} "
+                             f"при SCS {self.scs_khz} кГц (TS 38.101-1)")
+        if self.duplex == "TDD":
+            # паттерн: строка из D/U/S длиной 5-10, минимум один D и один U
+            pat = self.tdd_pattern.upper()
+            if len(pat) < 5 or len(pat) > 10 or any(c not in "DUS" for c in pat) \
+                    or "D" not in pat or "U" not in pat:
+                raise ValueError(f"Некорректный TDD-паттерн '{self.tdd_pattern}': нужна строка "
+                                 f"из D/U/S длиной 5-10, минимум один D и один U")
+            self.tdd_pattern = pat
         self.tti_duration_ms = get_tti_duration_ms(self.scs_khz)
         self.n_size_grid = get_n_size_grid(self.bw_mhz, self.scs_khz)
         self.mu = get_numerology_mu(self.scs_khz)
-        if self.duplex not in ("FDD", "TDD"):
-            raise ValueError("duplex должен быть 'FDD' или 'TDD'")
 
 def calculate_resources_for_packet(packet_size_bytes, mcs_index, start_prb=0, scs_khz=30, n_size_grid=273, num_layers=1, rv=0):
     # start_prb нужен для сдвига абонентов друг за другом в сетке. На расположение RE rv не влияет (только на выбор кодированных бит), поэтому сохраняем его как метаданные в PhyProcessingSizes.
@@ -1157,7 +1210,7 @@ def plot_re_level_grid(tti_slot, config, max_prb=50):
 
 if __name__ == "__main__":
     # запуск напрямую из консоли
-    config = CellConfig(bw_mhz=100, scs_khz=30, duplex="TDD", tdd_pattern="DDDSU")
+    config = CellConfig(band="n78", bw_mhz=100, scs_khz=30, tdd_pattern="DDDSU")
     num_sim_ttis = 6000
 
     df, metrics = run_simulation(config, num_sim_ttis)

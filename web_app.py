@@ -2,7 +2,8 @@ import streamlit as st
 import pandas as pd
 
 from calculator import (
-    CellConfig, prb_table, run_simulation, format_console_report,
+    CellConfig, run_simulation, format_console_report,
+    NR_BANDS, band_bw_options, get_n_size_grid,   # справочник диапазонов NR (TS 38.101-1)
     plot_resource_grid_heatmap, plot_users_dynamics, plot_mcs_histogram,
     plot_re_level_grid,      # RE-level визуализация одного TTI
     plot_soc_load_diagram,   # SoC-схема: нагрузка блоков через Shared RAM / AXI4
@@ -62,16 +63,27 @@ def _style_block_table(df):
 with st.sidebar:
     st.header("Параметры конфигурации")
 
-    duplex = st.selectbox("Режим дуплекса", ["FDD", "TDD"], index=0)
-    scs_khz = st.selectbox("SCS (нумерология), кГц", [15, 30, 60], index=1)
+    # каскад: band -> дуплекс (определяется диапазоном) -> SCS -> BW.
+    # Невозможные комбинации теперь не попадают в списки (TS 38.101-1)
+    band = st.selectbox("Диапазон (band)", list(NR_BANDS),
+                        index=list(NR_BANDS).index("n78"),
+                        help="Диапазон задаёт режим дуплекса и допустимые SCS/полосы")
+    band_info = NR_BANDS[band]
+    duplex = band_info["duplex"]
+    st.caption(f"{band}: {duplex}, {band_info['freq']}")
 
-    available_bw = sorted({bw for (bw, scs) in prb_table if scs == scs_khz})
+    scs_options = [s for s in band_info["scs"] if band_bw_options(band, s)]
+    scs_khz = st.selectbox("SCS (нумерология), кГц", scs_options,
+                           index=scs_options.index(30) if 30 in scs_options else 0)
+
+    available_bw = band_bw_options(band, scs_khz)
     bw_mhz = st.selectbox("Полоса (BW), МГц", available_bw,
-                           index=available_bw.index(100) if 100 in available_bw else 0)
+                          index=len(available_bw) - 1)
 
     tdd_pattern = "DDDSU"
     if duplex == "TDD":
-        tdd_pattern = st.text_input("TDD slot-паттерн (D/U/S)", value="DDDSU")
+        tdd_pattern = st.text_input("TDD slot-паттерн (D/U/S)", value="DDDSU",
+                                    help="Строка из D/U/S длиной 5-10, минимум один D и один U")
 
     num_layers = st.selectbox("MIMO слои", [1, 2], index=0,
                                help="1 = SISO, 2 = 2x2 MIMO")
@@ -84,11 +96,14 @@ with st.sidebar:
     # сколько PRB показывать в RE-level визуализации
     st.divider()
     st.subheader("RE-level визуализация")
+    # максимум ползунка зависит от текущей конфигурации (n_size_grid уже известен)
+    grid_prb_now = get_n_size_grid(bw_mhz, scs_khz)
     re_max_prb = st.slider(
         "Сколько PRB показать в RE-level графике",
-        min_value=10, max_value=273, value=50, step=10,
-        help="При n_size_grid=273 показывать все — картинка слишком вытянутая. "
-             "По умолчанию показываем первые 50 PRB."
+        min_value=10, max_value=max(10, (grid_prb_now // 10) * 10),
+        value=min(50, (grid_prb_now // 10) * 10), step=10,
+        help=f"В текущей сетке {grid_prb_now} PRB. Показывать все - картинка "
+             "слишком вытянутая, поэтому по умолчанию первые 50 PRB."
     )
 
     # ёмкость шины и скорость каждого блока конвейера
@@ -110,8 +125,12 @@ with st.sidebar:
 
 # запуск симул
 if run_button:
-    config = CellConfig(bw_mhz=bw_mhz, scs_khz=scs_khz, duplex=duplex,
-                         tdd_pattern=tdd_pattern, num_layers=num_layers)
+    try:
+        config = CellConfig(band=band, bw_mhz=bw_mhz, scs_khz=scs_khz,
+                            tdd_pattern=tdd_pattern, num_layers=num_layers)
+    except ValueError as e:
+        st.error(str(e))
+        st.stop()
 
     with st.spinner(f"Идёт симуляция ({num_sim_ttis} TTI)..."):
         df, metrics = run_simulation(config, num_sim_ttis,
