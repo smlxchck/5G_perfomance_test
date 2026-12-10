@@ -207,15 +207,15 @@ SCENARIOS = {
         "services": ("Веб и мессенджеры", "Видео (стриминг)"),
     },
     "Массовое мероприятие": {
-        "desc": "Пик нагрузки: полный сектор, короткий TTI (60 кГц), жирные пакеты.",
-        "band": "n78", "bw_mhz": 100, "scs_khz": 60, "tdd_pattern": "DDDSU", "num_layers": 2,
+        "desc": "Пик нагрузки: полный сектор, 4x4 MIMO, короткий TTI (60 кГц), жирные пакеты.",
+        "band": "n78", "bw_mhz": 100, "scs_khz": 60, "tdd_pattern": "DDDSU", "num_layers": 4,
         "start_users": 15, "min_users": 10, "max_users": 15, "max_prb_per_ue": 9,
         "users_change_prob": 0.0005, "snr_range": (15.0, 30.0),
         "services": ("Видео (стриминг)", "Файлы и обновления"),
     },
     "Пригород": {
         "desc": "Спальный район на n3 (FDD): средняя нагрузка, стабильный состав.",
-        "band": "n3", "bw_mhz": 20, "scs_khz": 15, "num_layers": 1,
+        "band": "n3", "bw_mhz": 20, "scs_khz": 15, "num_layers": 2,
         "start_users": 6, "max_users": 10, "max_prb_per_ue": 10,
         "users_change_prob": 0.0001, "snr_range": (10.0, 25.0),
         "services": ("Веб и мессенджеры", "VoIP (голос)"),
@@ -260,7 +260,7 @@ def service_payload_pools(services):
         ul.update(TRAFFIC_SERVICES[s]["ul"])
     return tuple(sorted(dl)), tuple(sorted(ul))
 
-def calculate_resources_for_packet(packet_size_bytes, mcs_index, start_prb=0, scs_khz=30, n_size_grid=273, num_layers=1, rv=0):
+def calculate_resources_for_packet(packet_size_bytes, mcs_index, start_prb=0, scs_khz=30, n_size_grid=273, num_layers=1, rv=0, max_prb_per_ue=None):
     # start_prb нужен для сдвига абонентов друг за другом в сетке. На расположение RE rv не влияет (только на выбор кодированных бит), поэтому сохраняем его как метаданные в PhyProcessingSizes.
 
     modulation, R_target, Qm = mcs_table[mcs_index]
@@ -288,9 +288,15 @@ def calculate_resources_for_packet(packet_size_bytes, mcs_index, start_prb=0, sc
     ## логика планировщика
     bits_per_re = Qm * R
     re_per_prb = 144 # 12 поднесущих * 12 символов 
-    bits_per_prb = re_per_prb * bits_per_re
+    bits_per_prb = re_per_prb * bits_per_re * num_layers  # добавил слои MIMO - TB делится между слоями (TS 38.214)
     
     allocated_prb = max(1, math.ceil((packet_size_bytes * 8 + 24) / bits_per_prb))
+
+    # лимит PRB на одного UE физразмеры и AXI считаем по фактическим выделенным PRB
+    # раньше при упоре в лимит AXI-байты считались по запрошенным PRB, которых в сетке нет
+    # на пиковых пресетах это завышало нагрузку Gridmapper/Eth to RRU примерно втрое
+    if max_prb_per_ue is not None:
+        allocated_prb = min(allocated_prb, max_prb_per_ue)
     
     # исправление бага библиотеки 
     pdsch.NStartBWP = 0                       
@@ -488,6 +494,10 @@ def generate_simulation_scenario(num_ttis, config=None):
         'buffer_sum': 0, 'buffer_count': 0, 'buffer_max': 0,
     }
 
+    # история числа абонентов в соте (для графика динамики)
+    # состав меняется редко (users_change_prob) != сколько UE получило аллокацию в TTI
+    cell_users_history = []
+
     def _new_harq_state():
         return {
             'busy_until': {p: -1 for p in range(HARQ_PROCESS_COUNT)},
@@ -555,6 +565,9 @@ def generate_simulation_scenario(num_ttis, config=None):
                         if st_gone:
                             harq_acc['dropped'] += len(st_gone['pending_dl']) + len(st_gone['pending_ul'])
 
+        # фиксируем состав соты на этот TTI уже после прихода/ухода группы
+        cell_users_history.append(len(active_users))
+
         # физика активных пользователей
         for ue_id in list(active_users.keys()):
             # плавный дрейф сигнала
@@ -589,7 +602,8 @@ def generate_simulation_scenario(num_ttis, config=None):
                     res = calculate_resources_for_packet(
                         entry['payload'], entry['mcs'], start_prb=current_prb_dl,
                         scs_khz=config.scs_khz, n_size_grid=config.n_size_grid,
-                        num_layers=config.num_layers, rv=entry['rv'])
+                        num_layers=config.num_layers, rv=entry['rv'],
+                        max_prb_per_ue=config.max_prb_per_ue)
                     alloc = min(res["Allocated PRBs"], max_prb_per_ue)
                     if current_prb_dl + alloc > config.n_size_grid:
                         continue   # не влезло - попробуем в следующем TTI
@@ -625,7 +639,7 @@ def generate_simulation_scenario(num_ttis, config=None):
                     # место в сетке проверяем ДО расчёта: если курсор дошёл до края (n_size_grid), свободных PRB нет - новый пакет в этом TTI не запланировать
                     if pid != -1 and current_prb_dl < config.n_size_grid:
                         payload_dl = random.choice(config.payload_dl_options)
-                        res_dl = calculate_resources_for_packet(payload_dl, mcs, start_prb=current_prb_dl, scs_khz=config.scs_khz, n_size_grid=config.n_size_grid, num_layers=config.num_layers)
+                        res_dl = calculate_resources_for_packet(payload_dl, mcs, start_prb=current_prb_dl, scs_khz=config.scs_khz, n_size_grid=config.n_size_grid, num_layers=config.num_layers, max_prb_per_ue=config.max_prb_per_ue)
                         alloc_prbs_dl = min(res_dl["Allocated PRBs"], max_prb_per_ue)
                         # PDCCH считается отдельно от PDSCH - свой Polar-кодер, не занимает PRB данных
                         res_pdcch = calculate_pdcch_resources(snr)
@@ -666,7 +680,8 @@ def generate_simulation_scenario(num_ttis, config=None):
                     res = calculate_resources_for_packet(
                         entry['payload'], entry['mcs'], start_prb=current_prb_ul,
                         scs_khz=config.scs_khz, n_size_grid=config.n_size_grid,
-                        num_layers=config.num_layers, rv=entry['rv'])
+                        num_layers=config.num_layers, rv=entry['rv'],
+                        max_prb_per_ue=config.max_prb_per_ue)
                     alloc = min(res["Allocated PRBs"], max_prb_per_ue)
                     if current_prb_ul + alloc > config.n_size_grid:
                         continue
@@ -697,7 +712,7 @@ def generate_simulation_scenario(num_ttis, config=None):
                     pid = _free_pid(st)
                     if pid != -1 and current_prb_ul < config.n_size_grid:
                         payload_ul = random.choice(config.payload_ul_options)
-                        res_ul = calculate_resources_for_packet(payload_ul, mcs, start_prb=current_prb_ul, scs_khz=config.scs_khz, n_size_grid=config.n_size_grid, num_layers=config.num_layers)
+                        res_ul = calculate_resources_for_packet(payload_ul, mcs, start_prb=current_prb_ul, scs_khz=config.scs_khz, n_size_grid=config.n_size_grid, num_layers=config.num_layers, max_prb_per_ue=config.max_prb_per_ue)
                         alloc_prbs_ul = min(res_ul["Allocated PRBs"], max_prb_per_ue)
 
                         if current_prb_ul + alloc_prbs_ul <= config.n_size_grid:
@@ -734,6 +749,8 @@ def generate_simulation_scenario(num_ttis, config=None):
         if tt_soft > harq_acc['buffer_max']:
             harq_acc['buffer_max'] = tt_soft
 
+    # отдаем историю состава соты через аккумулятор чтобы не менять сигнатуру generate_simulation_scenario (её распаковывают как 4 значения)
+    harq_acc['cell_users_per_tti'] = cell_users_history
     return config, array_of_ttis_dl, array_of_ttis_ul, harq_acc
 
 def recommend_buffer_architecture(stage_stats, num_ttis, tti_duration_ms,
@@ -813,16 +830,31 @@ def plot_resource_grid_heatmap(tti_slot, n_size_grid=273):
     fig.tight_layout()
     return fig
 
-def plot_users_dynamics(df, num_ttis, tti_duration_ms):
+def plot_users_dynamics(df, num_ttis, tti_duration_ms, cell_users_per_tti=None):
     users_per_tti = df[df['Direction'] == 'DL'].groupby('TTI')['UE_ID'].nunique()
     fig, ax = plt.subplots(figsize=(12, 6))
-    ax.plot(users_per_tti.index, users_per_tti.values, drawstyle='steps-post', color='#1f77b4', linewidth=2.5)
-    ax.set_title(f'Динамика активных абонентов в соте (Симуляция {num_ttis * tti_duration_ms / 1000} сек)', fontsize=14, pad=15)
+    # сколько UE реально получило DL-аллокацию в этом TTI (работа планировщика)
+    ax.plot(users_per_tti.index, users_per_tti.values, drawstyle='steps-post',
+            color='#1f77b4', linewidth=1.2, alpha=0.8,
+            label='UE с DL-аллокацией в TTI (сколько влезло в сетку)')
+    # сколько абонентов вообще находится в соте (users_change_prob)
+    if cell_users_per_tti is not None and len(cell_users_per_tti):
+        ax.plot(range(len(cell_users_per_tti)), cell_users_per_tti,
+                drawstyle='steps-post', color='#d62728', linewidth=2.5,
+                label='Абонентов в соте (состав меняется редко)')
+    ax.set_title(f'Динамика абонентов: в соте и запланированных в TTI '
+                 f'(симуляция {num_ttis * tti_duration_ms / 1000} сек)', fontsize=14, pad=15)
     ax.set_xlabel('Время (TTI)', fontsize=12)
-    ax.set_ylabel('Количество активных пользователей', fontsize=12)
+    ax.set_ylabel('Количество пользователей', fontsize=12)
     ax.grid(True, linestyle='--', alpha=0.7)
-    ax.set_ylim(0, 16)
+    y_max = 0
+    if len(users_per_tti):
+        y_max = max(y_max, users_per_tti.max())
+    if cell_users_per_tti is not None and len(cell_users_per_tti):
+        y_max = max(y_max, max(cell_users_per_tti))
+    ax.set_ylim(0, max(16, y_max + 1))
     ax.set_xlim(0, num_ttis)
+    ax.legend(loc='upper right')
     fig.tight_layout()
     return fig
 
@@ -950,7 +982,8 @@ def plot_soc_load_diagram(metrics, config):
 def run_simulation(config, num_ttis, axi_bus_capacity_gbps=7.5, block_speeds_gbps=None):
     # генерирует сценарий и считает все метрики. 
     _, dl_scenario, ul_scenario, harq_acc = generate_simulation_scenario(num_ttis=num_ttis, config=config)
-
+    # история состава соты (сколько UE активно в каждом TTI) - вынимаем из аккумулятора, она нужна графику "Динамика абонентов" (состав соты != запланированные в TTI UE)
+    cell_users_per_tti = harq_acc.pop('cell_users_per_tti', [])
     records = []
     for tti_dl, tti_ul in zip(dl_scenario, ul_scenario):
         for ue in tti_dl.users:
@@ -1049,6 +1082,7 @@ def run_simulation(config, num_ttis, axi_bus_capacity_gbps=7.5, block_speeds_gbp
         "dl_scenario": dl_scenario,
         "ul_scenario": ul_scenario,
         "num_ttis": num_ttis,
+        "cell_users_per_tti": cell_users_per_tti,
     }
     return df, metrics
 
@@ -1238,13 +1272,15 @@ def plot_re_level_grid(tti_slot, config, max_prb=50):
      
     # 4.2. Подписи зон сверху
      
-    y_zone = -n_subcarriers * 0.04   # чуть ниже нижней границы
-    ax.text(0.5, y_zone, 'PDCCH\n(Control)', ha='center', va='top',
+    zone_strip = n_subcarriers * 0.09
+    ax.set_ylim(n_subcarriers - 0.5, -0.5 - zone_strip)   # ось Y инвертирована (0-й поднесущий сверху)
+    y_zone = -0.5 - zone_strip * 0.5
+    ax.text(0.5, y_zone, 'PDCCH\n(Control)', ha='center', va='center',
             fontsize=8, fontweight='bold', color='#222222')
-    ax.text(3.0, y_zone, 'DM-RS\n(Reference)', ha='center', va='top',
+    ax.text(3.0, y_zone, 'DM-RS\n(Reference)', ha='center', va='center',
             fontsize=8, fontweight='bold', color='#996600')
     ax.text((4 + n_symbols - 1) / 2.0, y_zone, 'PDSCH (User Data)',
-            ha='center', va='top', fontsize=8, fontweight='bold',
+            ha='center', va='center', fontsize=8, fontweight='bold',
             color='#444444')
      
     # 4.3 Рамки ретрансмиссий HARQ - белый пунктир вокруг их PRB-блока
@@ -1276,8 +1312,6 @@ def plot_re_level_grid(tti_slot, config, max_prb=50):
               bbox_to_anchor=(1.02, 1.0), fontsize=8, framealpha=0.95,
               ncol=1, title='Channels', title_fontsize=9)
 
-    # Расширяем нижний отступ для подписей зон
-    ax.margins(y=0.08)
     fig.tight_layout()
     return fig
 

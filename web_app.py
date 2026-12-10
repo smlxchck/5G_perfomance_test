@@ -1,5 +1,6 @@
 import streamlit as st
 import pandas as pd
+import random
 
 from calculator import (
     CellConfig, run_simulation, format_console_report,
@@ -63,9 +64,10 @@ def _style_block_table(df):
 
 # боковая панель
 with st.sidebar:
+    # кнопка запуска
+    run_button = st.button("Запустить симуляцию", type="primary", use_container_width=True)
     st.header("Параметры конфигурации")
-
-    # пресеты сценариев: выставляют сразу всю конфигурацию (RF + абоненты + трафик).
+    # пресеты сценариев выставляют сразу всю конфигурацию (RF + абоненты + трафик).
     # "Свой (вручную)" - всё настраивается вручную
     scenario_names = ["Свой (вручную)"] + list(SCENARIOS)
     scenario = st.selectbox("Сценарий", scenario_names, index=0)
@@ -76,8 +78,7 @@ with st.sidebar:
     # каскад: band -> дуплекс (определяется диапазоном) -> SCS -> BW.
     # Невозможные комбинации просто не попадают в списки (TS 38.101-1).
     # На пресете конфигурация ниже блокируется (disabled), значения берутся из SCENARIOS.
-    # Ключи виджетов привязаны к сценарию, чтобы при его смене значения гарантированно
-    # выставлялись заново (иначе Streamlit помнит старое состояние по ключу)
+    # Ключи виджетов привязаны к сценарию, чтобы при его смене значения гарантированно выставлялись заново (иначе Streamlit помнит старое состояние по ключу).
     locked = preset is not None
 
     band = st.selectbox("Диапазон (band)", list(NR_BANDS),
@@ -108,10 +109,11 @@ with st.sidebar:
                                     disabled=locked, key=f"tdd_{scenario}",
                                     help="Строка из D/U/S длиной 5-10, минимум один D и один U")
 
-    num_layers = st.selectbox("MIMO слои", [1, 2],
-                              index=[1, 2].index(preset["num_layers"]) if preset else 0,
+    num_layers = st.selectbox("MIMO слои", [1, 2, 4],
+                              index=[1, 2, 4].index(preset["num_layers"]) if preset else 0,
                               disabled=locked, key=f"mimo_{scenario}",
-                              help="1 = SISO, 2 = 2x2 MIMO")
+                              help="1 = SISO, 2 = 2x2, 4 = 4x4 MIMO: каждый слой - отдельный "
+                                   "поток RE, растёт и скорость UE, и нагрузка на конвейер")
 
     # абоненты и трафик: на пресете берутся из SCENARIOS, вручную - из ползунков ниже.
     st.divider()
@@ -147,7 +149,7 @@ with st.sidebar:
     if preset:
         ue_cfg = {k: preset[k] for k in
                   ("start_users", "min_users", "max_users", "max_prb_per_ue",
-                   "users_change_prob", "snr_range")}
+                   "users_change_prob", "snr_range") if k in preset}
         ue_cfg["payload_dl_options"], ue_cfg["payload_ul_options"] = \
             service_payload_pools(preset["services"])
     else:
@@ -156,7 +158,9 @@ with st.sidebar:
                       payload_dl_options=dl_pool, payload_ul_options=ul_pool)
 
     st.divider()
-    num_sim_ttis = st.slider("Длительность симуляции, TTI", 500, 20000, 6000, step=500)
+    num_sim_ttis = st.slider("Длительность симуляции, TTI", 500, 50000, 6000, step=500,
+                             help="Длинная симуляция даёт точнее средние, но считается дольше "
+                                  "(50 000 TTI ~ 50 секунд)")
 
     st.caption(f"≈ {num_sim_ttis * (1.0/(scs_khz/15)) / 1000:.2f} сек реального времени")
 
@@ -187,8 +191,6 @@ with st.sidebar:
                 _stage, min_value=0.1, max_value=50.0,
                 value=float(_default), step=0.5,
                 help=f"Быстродействие блока '{_stage}' конвейера")
-
-    run_button = st.button("Запустить симуляцию", type="primary", use_container_width=True)
 
 # запуск симул
 if run_button:
@@ -320,34 +322,46 @@ if "df" in st.session_state:
         if "re_selected_tti" not in st.session_state:
             st.session_state["re_selected_tti"] = best_tti_idx
 
-        col_a, col_b, col_c = st.columns([5, 2, 1])
-        with col_a:
-            # Ползунок привязан к session_state ручной ввод его обновляет
-            selected_tti = st.slider(
-                "Выберите TTI для отображения",
-                min_value=0, max_value=num_ttis - 1,
-                value=st.session_state["re_selected_tti"], step=1,
-                help=f"Всего сымитировано {num_ttis} TTI. "
-                     f"По умолчанию показан самый загруженный (#{best_tti_idx})."
-            )
-            st.session_state["re_selected_tti"] = selected_tti
+        # первый TTI с ретрансмиссией - чтобы легко показать белые пунктирные рамки HARQ
+        retx_tti_idx = next((i for i, t in enumerate(dl_scenario)
+                             if any(u.is_retransmission for u in t.users)), None)
 
-        with col_b:
-            # Ручной ввод номера TTI
-            with st.form("tti_input_form", clear_on_submit=False):
-                manual_tti = st.number_input(
-                    "Или введите номер TTI вручную",
-                    min_value=0, max_value=num_ttis - 1,
-                    value=st.session_state["re_selected_tti"],
-                    step=1, key="manual_tti_input"
-                )
-                submitted = st.form_submit_button("Перейти", use_container_width=True)
-                if submitted:
-                    st.session_state["re_selected_tti"] = int(manual_tti)
-                    st.rerun()
+        # кнопки+- рисуем и обрабатываем до поля ввода, тогда number_input сразу показывает свежий номер
+        col_num, col_info = st.columns([1.5, 1.0])
+        col_j1, col_j2, col_j3 = st.columns([1.7, 1.7, 1.0])
+        with col_j1:
+            click_busy = st.button(f"Самый загруженный (#{best_tti_idx})",
+                                   use_container_width=True)
+        with col_j2:
+            click_retx = st.button(
+                f"С ретрансмиссией HARQ (#{retx_tti_idx})" if retx_tti_idx is not None
+                else "Ретрансмиссий в этой симуляции нет",
+                use_container_width=True, disabled=retx_tti_idx is None)
+        with col_j3:
+            click_rand = st.button("Случайный", use_container_width=True)
 
-        with col_c:
-            st.metric("Активных UE", len(dl_scenario[st.session_state["re_selected_tti"]].users))
+        if click_busy:
+            st.session_state["re_selected_tti"] = best_tti_idx
+        elif click_retx and retx_tti_idx is not None:
+            st.session_state["re_selected_tti"] = retx_tti_idx
+        elif click_rand:
+            st.session_state["re_selected_tti"] = random.randrange(num_ttis)
+
+        # номер TTI вводится напрямую. шаг по слотам - стрелками +- у самого поля
+        with col_num:
+            shown_tti = st.session_state["re_selected_tti"]
+            manual_tti = st.number_input(
+                f"Номер TTI (0…{num_ttis - 1})", min_value=0, max_value=num_ttis - 1,
+                value=shown_tti, step=1)
+            if manual_tti != shown_tti:
+                st.session_state["re_selected_tti"] = int(manual_tti)
+
+        with col_info:
+            st.metric("Активных UE",
+                      len(dl_scenario[st.session_state["re_selected_tti"]].users))
+
+        st.caption(f"Всего сымитировано {num_ttis} TTI: листайте слоты стрелками +/- "
+                   "у поля номера, прыгайте к интересным TTI кнопками или вводите номер напрямую.")
 
         # Финальное значение для отрисовки
         selected_tti = st.session_state["re_selected_tti"]
@@ -358,8 +372,16 @@ if "df" in st.session_state:
         except Exception as e:
             st.warning(f"Не удалось построить RE-level график: {e}")
 
-        st.subheader("Динамика активных абонентов")
-        fig2 = plot_users_dynamics(df, metrics["num_ttis"], config.tti_duration_ms)
+        st.subheader("Динамика абонентов")
+        st.caption(
+            "Красная линия — сколько абонентов сейчас в соте (состав меняется редко: за один "
+            "TTI группа 1-3 UE приходит/уходит с шансом users_change_prob). "
+            "Синяя линия — сколько UE реально получило DL-аллокацию в TTI: "
+            "в сетку PRB влезает разное число пакетов (случайные размеры пакетов, "
+            "дрейф SNR -> MCS, лимит PRB на UE, занятые HARQ-процессы)."
+        )
+        fig2 = plot_users_dynamics(df, metrics["num_ttis"], config.tti_duration_ms,
+                                   cell_users_per_tti=metrics.get("cell_users_per_tti"))
         st.pyplot(fig2)
 
         st.subheader("Распределение MCS (28 индексов)")
