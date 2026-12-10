@@ -381,34 +381,53 @@ def calculate_resources_for_packet(packet_size_bytes, mcs_index, start_prb=0, sc
         "Phy Sizes": phy_sizes # Возвращаем объект для генератора
     }
 
-# Упрощённая модель PDCCH: aggregation level по SNR, Polar-кодер (TS 38.212 п. 7.3, TS 38.213 п. 10)
-RE_PER_CCE = 72          # 1 CCE = 6 REG, 1 REG = 12 RE
-PDCCH_DCI_BITS = 40      # типовой payload DCI format 1_0
+# Модель PDCCH по TS 38.211 п.7.3.2 и TS 38.212 п.5.3-5.4 (честный Polar)
+# 1 CCE = 6 REG x 12 RE = 72 RE, из них 9 RE в каждом REG несут QPSK-символы PDCCH
+# (2 бита/RE) и 3 RE - DM-RS. Итого 54 RE данных = 108 кодированных бит на CCE
+# DCI + CRC24 -> CA-Polar (mother code N - степень двойки >= A) -> rate matching
+# до E = 108 * L бит (L - aggregation level) -> QPSK -> RE сетки
+RE_PER_CCE = 72            # всего RE в одном CCE (54 данных + 18 DM-RS)
+PDCCH_DATA_RE_PER_CCE = 54 # RE с QPSK-символами PDCCH в одном CCE
+PDCCH_BITS_PER_CCE = 108   # 54 RE x 2 бита (QPSK) = кодированных бит на CCE
+PDCCH_DCI_BITS = 40        # типовой payload DCI format 1_0
 
 def calculate_pdcch_resources(snr, dci_bits=PDCCH_DCI_BITS):
-    # чем хуже SNR тем больше CCE нужно для надёжного декодирования
+    # чем хуже SNR тем больше CCE нужно для надёжного декодирования (TS 38.213 п.10)
     if snr >= 20:   agg_level = 1
     elif snr >= 15: agg_level = 2
     elif snr >= 10: agg_level = 4
     elif snr >= 5:  agg_level = 8
     else:           agg_level = 16
 
-    num_re = agg_level * RE_PER_CCE
-    A = dci_bits + 24  # + CRC scrambled RNTI
+    num_re = agg_level * RE_PER_CCE               # всего RE (данные + DM-RS)
+    data_re = agg_level * PDCCH_DATA_RE_PER_CCE   # RE с QPSK-символами PDCCH
+    A = dci_bits + 24                             # DCI + CRC24 (TS 38.212 п.5.3.1)
+    polar_n = 1 << (A - 1).bit_length()           # mother code N = 2^ceil(log2(A))
 
-    dci_bytes = math.ceil(dci_bits / 8)
-    coded_bytes = math.ceil(A / 8)
-    grid_bytes = num_re * 4
+    dci_bytes = math.ceil(dci_bits / 8)           # DCI приходит от DU (Eth)
+    coded_bits = PDCCH_BITS_PER_CCE * agg_level   # E = 108 * L бит после rate matching
+    coded_bytes = math.ceil(coded_bits / 8)
+    qam_bytes = data_re * 4                       # 16 бит I + 16 бит Q на RE
+    grid_bytes = num_re * 4                       # весь грид, включая DM-RS
 
+    # PDCCH маршрутизируется через общие блоки конвейера 
+    # Eth from DU -> Encoder Polar -> QAM mapper -> Gridmapper -> Eth to RRU.
+    # DM-RS (3 RE в каждом REG) генерирует Gridmapper, поэтому пишет он больше, чем читает
     transactions = [
-        AxiTransaction("Encoder Polar",    read_bytes=dci_bytes,   write_bytes=coded_bytes),
-        AxiTransaction("PDCCH Gridmapper", read_bytes=coded_bytes, write_bytes=grid_bytes),
+        AxiTransaction("Eth DU RX",     read_bytes=0,          write_bytes=dci_bytes),
+        AxiTransaction("Encoder Polar", read_bytes=dci_bytes,  write_bytes=coded_bytes),
+        AxiTransaction("QAM mapper",    read_bytes=coded_bytes, write_bytes=qam_bytes),
+        AxiTransaction("Gridmapper",    read_bytes=qam_bytes,  write_bytes=grid_bytes),
+        AxiTransaction("Eth to RRU",    read_bytes=grid_bytes, write_bytes=0),
     ]
     axi_bus_bytes = sum(t.read_bytes + t.write_bytes for t in transactions)
 
     return {
         "Aggregation Level": agg_level,
         "PDCCH REs": num_re,
+        "PDCCH Data REs": data_re,
+        "Polar N": polar_n,
+        "Coded Bits (E)": coded_bits,
         "AXI Bus Load": axi_bus_bytes,
         "Transactions": transactions
     }
@@ -421,13 +440,15 @@ DEFAULT_BLOCK_SPEEDS_GBPS = {
     "Encoder Polar":    4.0,
     "QAM mapper":       1.5,   # медленный блок
     "Gridmapper":       1.0,   # самый медленный блок конвейера
-    "PDCCH Gridmapper": 2.0,
     "Eth to RRU":       8.0,   # чтение грида и отдача в RRU
 }
 
-# Порядок блоков в конвейере (для схемы SoC и графика накопления нагрузки)
+# Порядок блоков в конвейере (для схемы SoC, таблицы блоков и графика накопления).
+# После маршрутизации PDCCH через общие блоки порядок единый для обоих трактов
+# Eth from DU -> [Encoder LDPC (PDSCH) | Encoder Polar (PDCCH)] -> QAM mapper -> Gridmapper -> Eth to RRU
+AXI_PIPELINE_ORDER = ["Eth DU RX", "Encoder LDPC", "Encoder Polar", "QAM mapper", "Gridmapper", "Eth to RRU"]
 AXI_PDSCH_ORDER = ["Eth DU RX", "Encoder LDPC", "QAM mapper", "Gridmapper", "Eth to RRU"]
-AXI_PDCCH_ORDER = ["Encoder Polar", "PDCCH Gridmapper"]
+AXI_PDCCH_ORDER = ["Encoder Polar"]   # единственный блок, принадлежащий только управляющему тракту
 
 ## Параметры HARQ
 # В 5G DL до 16 параллельных HARQ-процессов на UE 8 - типовая рабочая величина.
@@ -874,8 +895,9 @@ def plot_mcs_histogram(df):
 def plot_axi_waterfall(metrics):
     # накопление нагрузки на AXI-шину по блокам конвейера (среднее за TTI) - каждый блок кладёт/забирает из Shared RAM свою порцию - с каждым блоком растёт суммарный трафик шины
     stage_stats = metrics["stage_stats"]
+    pdcch_stats = metrics.get("stage_stats_pdcch") or {}
     num_ttis = metrics["num_ttis"]
-    order = [s for s in AXI_PDSCH_ORDER + AXI_PDCCH_ORDER if s in stage_stats]
+    order = [s for s in AXI_PIPELINE_ORDER if s in stage_stats]
     order += [s for s in stage_stats if s not in order]
 
     reads  = [stage_stats[s]["read"]  / num_ttis / 1024 for s in order]   # КБ/TTI
@@ -886,30 +908,31 @@ def plot_axi_waterfall(metrics):
     x = np.arange(len(order))
     ax.bar(x, reads, color='#4c72b0', label='чтение из Shared RAM')
     ax.bar(x, writes, bottom=reads, color='#dd8452', label='запись в Shared RAM')
+    # доля PDCCH внутри каждого блока: после маршрутизации через общие блоки
+    # управляющий тракт проходит через Eth DU RX, QAM mapper, Gridmapper и Eth to RRU
+    pdcch_kb = [(pdcch_stats[s]["read"] + pdcch_stats[s]["write"]) / num_ttis / 1024
+                if s in pdcch_stats else 0.0 for s in order]
+    ax.bar(x, pdcch_kb, facecolor='none', edgecolor='#7a1f1f', hatch='///',
+           linewidth=0.8, label='в том числе PDCCH')
     ax.plot(x, cum, color='#222222', marker='o', linewidth=2, label='накопленная нагрузка на шину')
     for xi, ci in zip(x, cum):
         ax.annotate(f'{ci:.0f}', (xi, ci), textcoords='offset points', xytext=(0, 6),
                     ha='center', fontsize=8, color='#222222')
 
-    # разделитель между трактом данных (PDSCH) и управляющим трактом (PDCCH)
-    n_data = len([s for s in AXI_PDSCH_ORDER if s in stage_stats])
-    if 0 < n_data < len(order):
-        ax.axvline(n_data - 0.5, color='#999999', linestyle='--', linewidth=1)
-        ax.text(n_data - 0.35, max(cum) * 0.5, 'управляющий тракт (PDCCH)',
-                fontsize=8, color='#666666', rotation=90, va='center')
-
     ax.set_xticks(x)
     ax.set_xticklabels(order, rotation=20, ha='right', fontsize=9)
     ax.set_ylabel('КБ / TTI (среднее за симуляцию)')
-    ax.set_title('Накопление нагрузки на AXI-шину по блокам конвейера')
+    ax.set_title('Накопление нагрузки на AXI-шину по блокам конвейера (PDSCH + PDCCH)')
     ax.grid(axis='y', alpha=0.3)
     ax.legend(loc='upper left', bbox_to_anchor=(1.01, 1.0))
     return fig
 
 def plot_soc_load_diagram(metrics, config):
-    # SoC-схема с блоками
-    #Для каждого блока - чтение/запись КБ за TTI и требуемая скорость против его быстродействия. Цвет блока = загрузка - зелёный < 50%, жёлтый 50-80%, красный выше.
+    # SoC-схема
+    # Eth from DU -> [Encoder LDPC (PDSCH) | Encoder Polar (PDCCH)] -> общий QAM mapper -> общий Gridmapper -> Eth to RRU 
+    # Каждый блок читает и пишет в Shared RAM только через AXI4-шину. Цвет блока = загрузка. Зелёный < 50%, жёлтый 50-80%, красный выше
     stage_stats = metrics["stage_stats"]
+    pdcch_stats = metrics.get("stage_stats_pdcch") or {}
     speeds = metrics["block_speeds_gbps"]
     num_ttis = metrics["num_ttis"]
     tti_sec = config.tti_duration_ms / 1000.0
@@ -918,30 +941,34 @@ def plot_soc_load_diagram(metrics, config):
     total_avg_kb = metrics["axi_avg_per_tti"] / 1024
     peak_kb = metrics["axi_max_per_tti"] / 1024
 
-    fig, ax = plt.subplots(figsize=(14, 7.5), constrained_layout=True)
+    fig, ax = plt.subplots(figsize=(14, 8.5), constrained_layout=True)
     ax.set_xlim(0, 100)
     ax.set_ylim(0, 100)
     ax.axis('off')
-    ax.set_title(f'SoC 5G Downlink: нагрузка блоков через Shared RAM / AXI4 '
+    ax.set_title('SoC 5G Downlink: блоки конвейера через Shared RAM / AXI4 '
                  f'(симуляция {num_ttis} TTI × {config.tti_duration_ms} мс)', fontsize=12, pad=14)
 
     # Shared RAM
-    ax.add_patch(FancyBboxPatch((22, 83), 56, 11, boxstyle='round,pad=0.4',
+    ax.add_patch(FancyBboxPatch((32, 81), 36, 9, boxstyle='round,pad=0.4',
                                 facecolor='#d6e4ff', edgecolor='#1a3c6e', linewidth=1.5))
-    ax.text(50, 88.5, f'Shared RAM - через шину проходит {total_avg_kb:.1f} КБ/TTI',
+    ax.text(50, 85.5, f'Shared RAM — через шину проходит {total_avg_kb:.1f} КБ/TTI',
             ha='center', va='center', fontsize=10)
+    ax.annotate('', xy=(50, 76.5), xytext=(50, 81),
+                arrowprops=dict(arrowstyle='<->', color='#1a3c6e', linewidth=1.4))
 
-    # AXI4 BUS 
-    ax.add_patch(Rectangle((3, 63), 94, 8, facecolor='#222831', edgecolor='black'))
-    ax.text(50, 67, f'AXI4 BUS   {total_avg_kb:.1f} КБ/TTI (пик {peak_kb:.1f})   '
-                    f'утилизация {metrics["bus_util_avg_pct"]:.2f}% из {cap} ГБ/с',
+    # AXI4 BUS - горизонтальная шина на всю схему
+    ax.add_patch(Rectangle((3, 68), 94, 8.5, facecolor='#222831', edgecolor='black'))
+    ax.text(50, 72.25, f'AXI4 BUS   {total_avg_kb:.1f} КБ/TTI (пик {peak_kb:.1f})   '
+                       f'утилизация {metrics["bus_util_avg_pct"]:.2f}% из {cap} ГБ/с',
             color='white', ha='center', va='center', fontsize=10)
 
-    # блоки конвейера 
-    stages = [s for s in AXI_PDSCH_ORDER + AXI_PDCCH_ORDER if s in stage_stats]
+    # блоки конвейера - единый порядок для трактов PDSCH и PDCCH
+    stages = [s for s in AXI_PIPELINE_ORDER if s in stage_stats]
+    stages += [s for s in stage_stats if s not in stages]
     n = len(stages)
-    w, gap = 12.0, (94 - n * 12.0) / max(n - 1, 1)
-    y0, h = 16, 30
+    w = 13.0
+    gap = (94 - n * w) / max(n - 1, 1)
+    y0, h = 40, 24
     for i, stage in enumerate(stages):
         x = 3 + i * (w + gap)
         d = stage_stats[stage]
@@ -955,28 +982,45 @@ def plot_soc_load_diagram(metrics, config):
 
         face = '#c8e6c9' if u < 0.5 else ('#fff3c4' if u < 0.8 else '#ffcdd2')
         ax.add_patch(Rectangle((x, y0), w, h, facecolor=face, edgecolor='#333333', linewidth=1.2))
-        ax.annotate('', xy=(x + w / 2, 63), xytext=(x + w / 2, y0 + h),
+        # обмен блока с памятью - только через AXI4-шину
+        ax.annotate('', xy=(x + w / 2, 68), xytext=(x + w / 2, y0 + h),
                     arrowprops=dict(arrowstyle='<->', color='#555555', linewidth=1.2))
 
-        name = stage if len(stage) <= 11 else stage.replace(' ', '\n', 1)
+        name = stage if len(stage) <= 12 else stage.replace(' ', '\n', 1)
         ax.text(x + w / 2, y0 + h - 2.5, name, ha='center', va='top',
-                fontsize=8, fontweight='bold')
-        ax.text(x + w / 2, y0 + h * 0.52, f'Ч {r_kb:.1f} КБ\nЗ {w_kb:.1f} КБ/TTI',
+                fontsize=8.5, fontweight='bold')
+        ax.text(x + w / 2, y0 + 13, f'Ч {r_kb:.1f} КБ\nЗ {w_kb:.1f} КБ/TTI',
                 ha='center', va='center', fontsize=7.5)
-        ax.text(x + w / 2, y0 + 4.5, f'треб {req:.2f}/{sp:.2f} ГБ/с',
+        ax.text(x + w / 2, y0 + 5.5, f'треб {req:.2f}/{sp:.2f} ГБ/с',
                 ha='center', fontsize=7.5, color='#b71c1c' if u > 0.8 else '#1b5e20')
+        # доля PDCCH-трафика в блоке (после этапа 5 PDCCH идёт через общие блоки)
+        p = pdcch_stats.get(stage)
+        tot = d["read"] + d["write"]
+        if p and tot > 0:
+            share = (p["read"] + p["write"]) / tot * 100
+            ax.text(x + w / 2, y0 + 2.0, f'PDCCH {share:.0f}%',
+                    ha='center', fontsize=7, color='#7a1f1f')
         if pu > 1.0:
             ax.text(x + w / 2, y0 - 3.5, 'ПЕРЕГРУЗКА (пик)', ha='center',
                     fontsize=7.5, color='#b71c1c', fontweight='bold')
 
-    # легенда загрузки 
+    # пояснение трактов
+    ax.text(3, 30, 'Тракт PDSCH (данные):     Eth from DU → Encoder LDPC → QAM mapper → Gridmapper → Eth to RRU',
+            fontsize=8.5, color='#1b5e20')
+    ax.text(3, 25.5, 'Тракт PDCCH (управление): Eth from DU → Encoder Polar → QAM mapper → Gridmapper → Eth to RRU '
+                     '— блоки общие, нагрузка суммируется',
+            fontsize=8.5, color='#7a1f1f')
+
+    # легенда загрузки
     for j, (c, lbl) in enumerate([('#c8e6c9', 'загрузка < 50%'),
                                   ('#fff3c4', 'загрузка 50–80%'),
                                   ('#ffcdd2', 'загрузка > 80%')]):
-        lx = 14 + j * 25
-        ax.add_patch(Rectangle((lx, 5.5), 3, 3.5, facecolor=c, edgecolor='#333333'))
-        ax.text(lx + 4, 7.2, lbl, fontsize=8, va='center')
-    ax.text(85, 7.2, 'Ч - чтение, З - запись', fontsize=8, va='center', color='#555555')
+        lx = 14 + j * 26
+        ax.add_patch(Rectangle((lx, 16), 3, 3.5, facecolor=c, edgecolor='#333333'))
+        ax.text(lx + 4, 17.7, lbl, fontsize=8, va='center')
+    ax.text(3, 10, 'Ч — чтение, З — запись; каждый блок читает и пишет в Shared RAM только через AXI4-шину. '
+                   'DM-RS для PDCCH (3 RE в каждом REG) генерирует Gridmapper.',
+            fontsize=8, color='#555555')
     return fig
 
 def run_simulation(config, num_ttis, axi_bus_capacity_gbps=7.5, block_speeds_gbps=None):
@@ -1016,12 +1060,18 @@ def run_simulation(config, num_ttis, axi_bus_capacity_gbps=7.5, block_speeds_gbp
 
     # трафик AXI по стадиям конвейера - сумма за симуляцию + пик за TTI.
     stage_stats = {}
+    stage_stats_pdcch = {}
     for tti_slot in dl_scenario + ul_scenario:
         per_tti = {}
+        per_tti_pdcch = {}
         for ue in tti_slot.users:
             # транзакции трактa данных (PDSCH) + управляющего (PDCCH, только DL)
             for t in list(ue.phy_sizes.axi_transactions) + list(ue.pdcch_transactions):
                 d = per_tti.setdefault(t.stage, [0, 0])
+                d[0] += t.read_bytes
+                d[1] += t.write_bytes
+            for t in ue.pdcch_transactions:
+                d = per_tti_pdcch.setdefault(t.stage, [0, 0])
                 d[0] += t.read_bytes
                 d[1] += t.write_bytes
         for stage, (r, w) in per_tti.items():
@@ -1029,6 +1079,10 @@ def run_simulation(config, num_ttis, axi_bus_capacity_gbps=7.5, block_speeds_gbp
             d["read"] += r
             d["write"] += w
             d["peak"] = max(d["peak"], r + w)
+        for stage, (r, w) in per_tti_pdcch.items():
+            d = stage_stats_pdcch.setdefault(stage, {"read": 0, "write": 0})
+            d["read"] += r
+            d["write"] += w
 
     total_time_sec = num_ttis * config.tti_duration_ms / 1000.0
     dl_payload_per_tti = df[df['Direction'] == 'DL'].groupby('TTI')['Payload_Bits'].sum().reindex(range(num_ttis), fill_value=0)
@@ -1066,6 +1120,7 @@ def run_simulation(config, num_ttis, axi_bus_capacity_gbps=7.5, block_speeds_gbp
         "axi_bus_capacity_gbps": axi_bus_capacity_gbps,
         "block_speeds_gbps": {**DEFAULT_BLOCK_SPEEDS_GBPS, **(block_speeds_gbps or {})},
         "stage_stats": stage_stats,
+        "stage_stats_pdcch": stage_stats_pdcch,
         "bus_util_avg_pct": bus_util_avg_pct,
         "bus_util_peak_pct": bus_util_peak_pct,
         "buffer_recommendation": recommend_buffer_architecture(
@@ -1112,17 +1167,22 @@ def format_console_report(df, metrics, config):
     speeds = metrics['block_speeds_gbps']
     tti_sec = config.tti_duration_ms / 1000.0
     num_ttis_r = metrics['num_ttis']
-    order = [s for s in AXI_PDSCH_ORDER + AXI_PDCCH_ORDER if s in metrics['stage_stats']]
+    order = [s for s in AXI_PIPELINE_ORDER if s in metrics['stage_stats']]
     order += [s for s in metrics['stage_stats'] if s not in order]
-    lines.append(f"{'Блок':<18}{'Чтение':>9}{'Запись':>9}{'Треб.':>8}{'Есть':>7}{'Загрузка':>9}")
-    lines.append(f"{'':<18}{'КБ/TTI':>9}{'КБ/TTI':>9}{'ГБ/с':>8}{'ГБ/с':>7}{'':>9}")
+    pdcch_stats_r = metrics.get('stage_stats_pdcch', {})
+    lines.append(f"{'Блок':<18}{'Чтение':>9}{'Запись':>9}{'Треб.':>8}{'Есть':>7}{'Загрузка':>9}{'PDCCH':>8}")
+    lines.append(f"{'':<18}{'КБ/TTI':>9}{'КБ/TTI':>9}{'ГБ/с':>8}{'ГБ/с':>7}{'':>9}{'доля':>8}")
     for stage in order:
         s = metrics['stage_stats'][stage]
         r_kb = s['read'] / num_ttis_r / 1024
         w_kb = s['write'] / num_ttis_r / 1024
         req = ((s['read'] + s['write']) / num_ttis_r / tti_sec) / 1e9
         sp = speeds.get(stage, 5.0)
-        lines.append(f"{stage:<18}{r_kb:>9.1f}{w_kb:>9.1f}{req:>8.2f}{sp:>7.2f}{req/sp*100:>8.0f}%")
+        p = pdcch_stats_r.get(stage)
+        tot = s['read'] + s['write']
+        pdcch_share = (p['read'] + p['write']) / tot * 100 if p and tot > 0 else 0.0
+        lines.append(f"{stage:<18}{r_kb:>9.1f}{w_kb:>9.1f}{req:>8.2f}{sp:>7.2f}"
+                     f"{req/sp*100:>8.0f}%{pdcch_share:>7.0f}%")
     lines.append("\n--- HARQ (гибридный автоматический повтор) ---")
     lines.append(f"Транспортных блоков (TB): {metrics['harq_tb_total']} | Ретрансмиссий: {metrics['harq_retx_total']} | Отброшено после RV{HARQ_MAX_RETX}: {metrics['harq_dropped']}")
     lines.append(f"BLER первой передачи: {metrics['harq_bler_effective'] * 100:.1f} %")

@@ -12,7 +12,7 @@ from calculator import (
     plot_soc_load_diagram,   # SoC-схема: нагрузка блоков через Shared RAM / AXI4
     plot_axi_waterfall,      # накопление нагрузки на шину по конвейеру
     DEFAULT_BLOCK_SPEEDS_GBPS,
-    AXI_PDSCH_ORDER, AXI_PDCCH_ORDER,   # порядок блоков конвейера (для таблицы карточек)
+    AXI_PIPELINE_ORDER,   # порядок блоков конвейера (таблица, схема SoC, waterfall)
 )
 
 st.set_page_config(page_title="5G NR Hardware Load Calculator", layout="wide")
@@ -30,7 +30,8 @@ def _block_table_df(metrics, config):
     speeds = metrics["block_speeds_gbps"]
     num_ttis = metrics["num_ttis"]
     tti_sec = config.tti_duration_ms / 1000.0
-    order = [s for s in AXI_PDSCH_ORDER + AXI_PDCCH_ORDER if s in stage_stats]
+    pdcch_stats = metrics.get("stage_stats_pdcch") or {}
+    order = [s for s in AXI_PIPELINE_ORDER if s in stage_stats]
     order += [s for s in stage_stats if s not in order]
     rows = []
     for stage in order:
@@ -38,6 +39,9 @@ def _block_table_df(metrics, config):
         req = ((s["read"] + s["write"]) / num_ttis / tti_sec) / 1e9
         peak_req = (s.get("peak", 0) / tti_sec) / 1e9
         sp = speeds.get(stage, 5.0)
+        p = pdcch_stats.get(stage)
+        tot = s["read"] + s["write"]
+        pdcch_share = (p["read"] + p["write"]) / tot * 100 if p and tot > 0 else 0.0
         rows.append({
             "Блок": stage,
             "Чтение КБ/TTI": s["read"] / num_ttis / 1024,
@@ -46,6 +50,7 @@ def _block_table_df(metrics, config):
             "Есть ГБ/с": sp,
             "Загрузка %": req / sp * 100 if sp > 0 else float("inf"),
             "Пик %": peak_req / sp * 100 if sp > 0 else float("inf"),
+            "PDCCH %": pdcch_share,
         })
     return pd.DataFrame(rows)
 
@@ -60,7 +65,7 @@ def _style_block_table(df):
             .apply(_row_color, axis=1)
             .format({"Чтение КБ/TTI": "{:.1f}", "Запись КБ/TTI": "{:.1f}",
                      "Треб. ГБ/с": "{:.3f}", "Есть ГБ/с": "{:.2f}",
-                     "Загрузка %": "{:.1f}", "Пик %": "{:.1f}"}))
+                     "Загрузка %": "{:.1f}", "Пик %": "{:.1f}", "PDCCH %": "{:.0f}"}))
 
 # боковая панель
 with st.sidebar:
@@ -280,17 +285,20 @@ if "df" in st.session_state:
     with tab_soc:
         st.subheader("SoC 5G Downlink: нагрузка блоков через Shared RAM / AXI4")
         st.caption(
-            "Схема из постановки задачи: каждый блок конвейера читает и пишет в Shared RAM "
-            "через AXI4-шину. Для каждого блока показаны чтение (Ч) и запись (З) в среднем за TTI "
-            "и требуемая скорость против его быстродействия (настраивается в сайдбаре). "
-            "Цвет блока — загрузка: зелёный < 50%, жёлтый 50–80%, красный выше."
+            "Топология — Eth from DU → [Encoder LDPC | Encoder Polar] → "
+            "общий QAM mapper → общий Gridmapper → Eth to RRU. Каждый блок читает и пишет в Shared RAM "
+            "только через AXI4-шину; для блока показаны чтение (Ч), запись (З) в среднем за TTI, "
+            "требуемая скорость против его быстродействия (настраивается в сайдбаре) и доля "
+            "PDCCH-трафика. Цвет блока — загрузка: зелёный < 50%, жёлтый 50–80%, красный выше."
         )
         st.pyplot(plot_soc_load_diagram(metrics, config))
 
         st.subheader("Накопление нагрузки по конвейеру")
         st.caption(
             "Сколько байт каждый блок кладёт/забирает из Shared RAM и как с каждым блоком "
-            "растёт суммарная нагрузка на шину (среднее за TTI). Справа — управляющий тракт PDCCH."
+            "растёт суммарная нагрузка на шину (среднее за TTI). Штриховка — доля PDCCH: "
+            "управляющий тракт идёт через те же блоки, что и данные, отдельный блок только "
+            "у Polar-кодера."
         )
         st.pyplot(plot_axi_waterfall(metrics))
 
